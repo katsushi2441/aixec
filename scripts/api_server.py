@@ -190,6 +190,43 @@ def _disk_cache_set(namespace, key, payload):
     except Exception:
         pass
 
+_SLUG_INDEX_TTL = int(os.environ.get("AIXEC_SLUG_INDEX_TTL", "300") or "300")
+_slug_index_lock = threading.Lock()
+_slug_index = {"built": 0.0, "map": {}}
+
+
+def _slug_parts(maker, model, name, make_slug):
+    legacy = re.sub(r'[\s/\(\)\[\]\\\.]+', '-', (maker + '-' + model).strip('-'))
+    legacy = re.sub(r'-+', '-', legacy).strip('-')
+    maker_only = re.sub(r'[\s/\(\)\[\]\\\.]+', '-', maker)
+    maker_only = re.sub(r'-+', '-', maker_only).strip('-')
+    return (make_slug(maker, model, name), legacy, maker_only)
+
+
+def _slug_index_get(conn, make_slug):
+    """slug → 商品 id。作り直している間は前の表を返す（待たせない）。"""
+    now = time.time()
+    current = _slug_index["map"]
+    if current and now - _slug_index["built"] < _SLUG_INDEX_TTL:
+        return current
+    if not _slug_index_lock.acquire(blocking=not current):
+        return current
+    try:
+        if _slug_index["map"] and time.time() - _slug_index["built"] < _SLUG_INDEX_TTL:
+            return _slug_index["map"]
+        mapping = {}
+        for pid, maker, model, name in conn.execute(
+                'SELECT id, maker, model_number, name FROM products ORDER BY rowid'):
+            for key in _slug_parts(maker or '', model or '', name or '', make_slug):
+                if key and key not in mapping:
+                    mapping[key] = pid
+        _slug_index["map"] = mapping
+        _slug_index["built"] = time.time()
+        return mapping
+    finally:
+        _slug_index_lock.release()
+
+
 def _singleflight_lock(key):
     with _disk_cache_locks_lock:
         lock = _disk_cache_locks.get(key)
@@ -2084,18 +2121,16 @@ class Handler(BaseHTTPRequestHandler):
         return s.strip('-')
 
     def find_by_slug(self, conn, slug):
-        rows = conn.execute('SELECT * FROM products').fetchall()
-        for row in rows:
-            maker = row['maker'] or ''
-            model = row['model_number'] or ''
-            name = row['name'] or ''
-            legacy = re.sub(r'[\s/\(\)\[\]\\\.]+', '-', (maker + '-' + model).strip('-'))
-            legacy = re.sub(r'-+', '-', legacy).strip('-')
-            maker_only = re.sub(r'[\s/\(\)\[\]\\\.]+', '-', maker)
-            maker_only = re.sub(r'-+', '-', maker_only).strip('-')
-            if self.make_slug(maker, model, name) == slug or legacy == slug or maker_only == slug:
-                return row
-        return None
+        # 2026-12-19: 以前は要求のたびに products 全件（約9万件・全列）を読んで1件ずつ照合していた。
+        # 1件で数百MB・数秒かかり、見つからない slug のクローラーが重なるとスレッドが292本たまり
+        # 16GB の上限で固まった（今日だけで oomd に3回落とされた）。slug → id の対応表を
+        # 必要な列だけで作ってメモリに置き、_SLUG_INDEX_TTL 秒ごとに作り直す。照合の決まりは前と同じ
+        # （make_slug・legacy・maker_only のどれかが一致した、表の並びで最初の行）。
+        index = _slug_index_get(conn, self.make_slug)
+        product_id = index.get(slug)
+        if product_id is None:
+            return None
+        return conn.execute('SELECT * FROM products WHERE id = ?', (product_id,)).fetchone()
 
     def resolve_existing_product(self, conn, values):
         if values.get('id'):
